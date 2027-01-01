@@ -542,3 +542,17 @@ fn default_timeout() -> u64 {
 fn default_tail_lines() -> u32 {
     200
 }
+
+#[cfg(test)]
+mod model_tests {
+    use super::Msg;
+
+    #[test]
+    fn model_request_ignores_endpoint_and_model_fields() {
+        let msg: Msg = serde_json::from_str(r#"{"type":"model_infer","id":"1","input":"hello","url":"http://example.com","model":"other","headers":{"x":"y"}}"#).unwrap();
+        let encoded = serde_json::to_value(msg).unwrap();
+        assert!(encoded.get("url").is_none());
+        assert!(encoded.get("model").is_none());
+        assert!(encoded.get("headers").is_none());
+    }
+}

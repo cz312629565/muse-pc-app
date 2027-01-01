@@ -23,8 +23,17 @@ use tokio::sync::Semaphore;
 const ENDPOINT_HOST: &str = "127.0.0.1";
 const ENDPOINT_PORT: u16 = 18080;
 const ENDPOINT_PATH: &str = "/v1/chat/completions";
-/// Fixed model name sent to LocModel.
-pub const MODEL_NAME: &str = "qwen4";
+/// Default model name sent to LocModel (actual LocModel id).
+/// The PC owner may override via the MUSE_MODEL_NAME environment
+/// variable on the device; the remote caller can never set it.
+pub const MODEL_NAME: &str = "qwen4-35b-a3b-ad-uncensored-iq3_s";
+
+pub fn model_name() -> String {
+    std::env::var("MUSE_MODEL_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| MODEL_NAME.to_string())
+}
 
 pub const MAX_INPUT_CHARS: usize = 20_000;
 pub const MAX_TOKENS_CAP: u32 = 4096;
@@ -34,7 +43,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT: usize = 2;
 /// Hard cap on the HTTP response we will buffer (output text is
 /// bounded by max_tokens, this only guards a broken local server).
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub struct InferError {
@@ -99,7 +108,7 @@ pub fn validate(
 /// thinking disabled: the local model can only answer in text.
 pub fn build_body(input: &str, params: InferParams) -> String {
     serde_json::json!({
-        "model": MODEL_NAME,
+        "model": model_name(),
         "messages": [{"role": "user", "content": input}],
         "max_tokens": params.max_tokens,
         "temperature": params.temperature,
@@ -116,8 +125,8 @@ pub fn parse_output(body: &str) -> Result<String, InferError> {
     })?;
     if let Some(err) = v.get("error") {
         return Err(InferError::new(
-            "model_error",
-            format!("local model returned error: {err}"),
+            upstream_error_code(&err.to_string()),
+            "local model returned an error",
         ));
     }
     v.pointer("/choices/0/message/content")
@@ -126,104 +135,118 @@ pub fn parse_output(body: &str) -> Result<String, InferError> {
         .ok_or_else(|| InferError::new("model_error", "model response has no message content"))
 }
 
-/// Decode an HTTP/1.1 chunked transfer body.
-fn decode_chunked(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = raw;
-    loop {
-        let nl = rest.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&rest[..nl]).ok()?.trim();
-        let size = usize::from_str_radix(size_str.split(';').next()?.trim(), 16).ok()?;
-        rest = &rest[nl + 2..];
-        if size == 0 {
-            return Some(out);
+// None means more bytes are needed; malformed framing is an error.
+fn response(raw: &[u8], eof: bool) -> Result<Option<(u16, String)>, InferError> {
+    let bad = || InferError::new("model_error", "malformed local model response");
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if eof { Err(bad()) } else { Ok(None) };
+    };
+    let head = std::str::from_utf8(&raw[..sep]).map_err(|_| bad())?;
+    let mut lines = head.split("\r\n");
+    let mut status_line = lines.next().ok_or_else(bad)?.split_whitespace();
+    let version = status_line.next().ok_or_else(bad)?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { return Err(bad()); }
+    let status: u16 = status_line.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+    if !(200..=599).contains(&status) { return Err(bad()); }
+    let mut length = None;
+    let mut transfer = Vec::new();
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or_else(bad)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            let n: usize = value.trim().parse().map_err(|_| bad())?;
+            if length.replace(n).is_some() || n > MAX_RESPONSE_BYTES { return Err(bad()); }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            transfer.extend(value.split(',').map(|v| v.trim().to_ascii_lowercase()));
         }
-        if rest.len() < size + 2 {
-            return None;
-        }
-        out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
     }
+    if !transfer.is_empty() && (transfer.len() != 1 || transfer[0] != "chunked" || length.is_some()) { return Err(bad()); }
+    let data = &raw[sep + 4..];
+    let body = if !transfer.is_empty() {
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        loop {
+            let Some(nl) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+                return if eof { Err(bad()) } else { Ok(None) };
+            };
+            let line_end = pos.checked_add(nl).ok_or_else(bad)?;
+            let line = std::str::from_utf8(&data[pos..line_end]).map_err(|_| bad())?;
+            let size = usize::from_str_radix(line.split(';').next().ok_or_else(bad)?.trim(), 16).map_err(|_| bad())?;
+            pos = line_end.checked_add(2).ok_or_else(bad)?;
+            if size == 0 {
+                // Accept empty trailers or syntactically valid trailer fields.
+                loop {
+                    let Some(n) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+                        return if eof { Err(bad()) } else { Ok(None) };
+                    };
+                    let end = pos.checked_add(n).ok_or_else(bad)?;
+                    if n == 0 { break; }
+                    let trailer = std::str::from_utf8(&data[pos..end]).map_err(|_| bad())?;
+                    if !trailer.contains(':') { return Err(bad()); }
+                    pos = end.checked_add(2).ok_or_else(bad)?;
+                }
+                break out;
+            }
+            if size > MAX_RESPONSE_BYTES || out.len().checked_add(size).ok_or_else(bad)? > MAX_RESPONSE_BYTES { return Err(bad()); }
+            let end = pos.checked_add(size).ok_or_else(bad)?;
+            let framed = end.checked_add(2).ok_or_else(bad)?;
+            if data.len() < framed { return if eof { Err(bad()) } else { Ok(None) }; }
+            if &data[end..framed] != b"\r\n" { return Err(bad()); }
+            out.extend_from_slice(&data[pos..end]);
+            pos = framed;
+        }
+    } else if let Some(n) = length {
+        if data.len() < n { return if eof { Err(bad()) } else { Ok(None) }; }
+        data[..n].to_vec()
+    } else {
+        if !eof { return Ok(None); }
+        data.to_vec()
+    };
+    let text = String::from_utf8(body).map_err(|_| bad())?;
+    Ok(Some((status, text)))
 }
 
-/// Split a raw HTTP response into (status, body text).
-fn split_response(raw: &[u8]) -> Result<(u16, String), InferError> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| InferError::new("model_error", "malformed HTTP response from local model"))?;
-    let head = String::from_utf8_lossy(&raw[..sep]).to_lowercase();
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| InferError::new("model_error", "malformed HTTP status from local model"))?;
-    let body_raw = &raw[sep + 4..];
-    let body = if head.contains("transfer-encoding: chunked") {
-        decode_chunked(body_raw)
-            .ok_or_else(|| InferError::new("model_error", "malformed chunked model response"))?
-    } else {
-        body_raw.to_vec()
-    };
-    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+fn upstream_error_code(body: &str) -> &'static str {
+    let text = body.to_ascii_lowercase();
+    if text.contains("no model") || text.contains("model not loaded") || text.contains("model is not loaded") || text.contains("model_not_found") || text.contains("model not found") {
+        "model_offline"
+    } else { "model_error" }
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, InferError> {
+    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        .ok_or_else(|| InferError::new("model_error", "local model timed out"))
 }
 
 fn infer_blocking(input: String, params: InferParams) -> Result<String, InferError> {
+    let deadline = Instant::now() + TIMEOUT;
     let body = build_body(&input, params);
     let mut stream = TcpStream::connect_timeout(
-        &format!("{ENDPOINT_HOST}:{ENDPOINT_PORT}")
-            .parse()
-            .expect("fixed endpoint parses"),
-        Duration::from_secs(3),
-    )
-    .map_err(|e| {
-        InferError::new(
-            "model_offline",
-            format!("local model not reachable at {ENDPOINT_HOST}:{ENDPOINT_PORT}: {e}"),
-        )
-    })?;
-    let _ = stream.set_read_timeout(Some(TIMEOUT));
-    let _ = stream.set_write_timeout(Some(TIMEOUT));
-    let req = format!(
-        "POST {ENDPOINT_PATH} HTTP/1.1\r\nHost: {ENDPOINT_HOST}:{ENDPOINT_PORT}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).map_err(|e| {
-        InferError::new("model_offline", format!("writing to local model failed: {e}"))
-    })?;
+        &format!("{ENDPOINT_HOST}:{ENDPOINT_PORT}").parse().expect("fixed endpoint parses"),
+        remaining(deadline)?.min(Duration::from_secs(3)),
+    ).map_err(|_| InferError::new("model_offline", "local model unavailable"))?;
+    let req = format!("POST {ENDPOINT_PATH} HTTP/1.1\r\nHost: {ENDPOINT_HOST}:{ENDPOINT_PORT}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let mut pending = req.as_bytes();
+    while !pending.is_empty() {
+        stream.set_write_timeout(Some(remaining(deadline)?)).map_err(|_| InferError::new("model_error", "local model I/O failed"))?;
+        let n = stream.write(pending).map_err(|_| InferError::new("model_error", "local model I/O failed"))?;
+        if n == 0 { return Err(InferError::new("model_error", "local model I/O failed")); }
+        pending = &pending[n..];
+    }
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if raw.len() > MAX_RESPONSE_BYTES {
-                    return Err(InferError::new(
-                        "model_error",
-                        "local model response exceeds size cap",
-                    ));
-                }
-            }
-            Err(e) => {
-                return Err(InferError::new(
-                    "model_error",
-                    format!("reading local model response failed: {e}"),
-                ))
-            }
+        stream.set_read_timeout(Some(remaining(deadline)?)).map_err(|_| InferError::new("model_error", "local model I/O failed"))?;
+        let n = stream.read(&mut buf).map_err(|_| InferError::new("model_error", "local model I/O failed"))?;
+        if raw.len().checked_add(n).filter(|n| *n <= MAX_RESPONSE_BYTES).is_none() {
+            return Err(InferError::new("model_error", "local model response exceeds size cap"));
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some((status, text)) = response(&raw, n == 0)? {
+            remaining(deadline)?;
+            if status != 200 { return Err(InferError::new(upstream_error_code(&text), "local model returned an error")); }
+            return parse_output(&text);
         }
     }
-    let (status, text) = split_response(&raw)?;
-    if status != 200 {
-        // A reachable server that refuses (model not loaded etc.)
-        // is model_error; only connect failure is model_offline.
-        return Err(InferError::new(
-            "model_error",
-            format!("local model HTTP {status}: {}", &text[..text.len().min(300)]),
-        ));
-    }
-    parse_output(&text)
 }
 
 fn semaphore() -> Arc<Semaphore> {
@@ -285,7 +308,7 @@ mod tests {
     fn body_has_no_tools_and_thinking_off() {
         let body = build_body("classify this", validate("classify this", None, None).unwrap());
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["model"], MODEL_NAME);
+        assert_eq!(v["model"], model_name());
         assert_eq!(v["enable_thinking"], false);
         assert!(v.get("tools").is_none());
         assert!(v.get("functions").is_none());
@@ -296,7 +319,7 @@ mod tests {
     fn parse_output_extracts_content() {
         let body = r#"{"choices":[{"message":{"content":"tech"}}]}"#;
         assert_eq!(parse_output(body).unwrap(), "tech");
-        assert_eq!(parse_output(r#"{"error":"no model"}"#).unwrap_err().code, "model_error");
+        assert_eq!(parse_output(r#"{"error":"no model"}"#).unwrap_err().code, "model_offline");
         assert!(parse_output("not json").is_err());
         assert!(parse_output(r#"{"choices":[]}"#).is_err());
     }
@@ -304,12 +327,32 @@ mod tests {
     #[test]
     fn split_response_handles_chunked_and_length() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let (status, body) = split_response(raw).unwrap();
+        let (status, body) = response(raw, true).unwrap().unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, "hello world");
         let raw = b"HTTP/1.1 503 Nope\r\nContent-Length: 2\r\n\r\n{}";
-        let (status, body) = split_response(raw).unwrap();
+        let (status, body) = response(raw, true).unwrap().unwrap();
         assert_eq!(status, 503);
         assert_eq!(body, "{}");
+    }
+
+    #[test]
+    fn framing_rejects_truncation_overflow_and_invalid_utf8() {
+        assert!(response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", false).unwrap().is_none());
+        assert!(response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", true).is_err());
+        assert!(response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFFFFFFFF\r\n", true).is_err());
+        assert!(response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naXX0\r\n\r\n", true).is_err());
+        assert!(response(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\xff", true).is_err());
+        assert!(response(b"HTTP/1.1 100 Continue\r\n\r\n", false).is_err());
+    }
+
+    #[test]
+    fn complete_response_does_not_require_eof_and_errors_are_sanitized() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        assert!(response(raw, false).unwrap().is_some());
+        let e = parse_output(r#"{"error":"model not loaded secret 密码"}"#).unwrap_err();
+        assert_eq!(e.code, "model_offline");
+        assert!(!e.message.contains("secret"));
+        assert!(remaining(Instant::now() - Duration::from_secs(1)).is_err());
     }
 }
