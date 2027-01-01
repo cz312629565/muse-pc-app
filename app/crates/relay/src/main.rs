@@ -147,6 +147,7 @@ fn is_request(v: &Value) -> bool {
             | Some("input_batch")
             | Some("window_list")
             | Some("window_raise")
+            | Some("model_infer")
             | Some("signed")
     )
 }
