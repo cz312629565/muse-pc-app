@@ -759,7 +759,15 @@ impl Device {
     async fn serve_once(self: &Arc<Self>) -> Result<()> {
         crate::ensure_crypto_provider();
         let relay_url = relay_connect_url(&self.cfg.relay_url, &self.cfg.link_id);
-        let (ws, _) = tokio_tungstenite::connect_async(&relay_url).await?;
+        // Bound inbound frame allocation (flood guard) without
+        // breaking legitimate large requests such as file_write
+        // payloads. model_infer inputs are far smaller (20,000
+        // chars) and additionally bounded by the in-flight limit
+        // and on-device parameter validation.
+        let mut ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        ws_config.max_message_size = Some(8 * 1024 * 1024);
+        ws_config.max_frame_size = Some(8 * 1024 * 1024);
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(&relay_url, Some(ws_config), false).await?;
         let (sink, mut stream) = ws.split();
         // The sink is shared between the writer task (application
         // frames) and the ping task (liveness probes); sends are
@@ -1081,9 +1089,20 @@ impl Device {
                 max_tokens,
                 temperature,
             } => {
+                static IN_FLIGHT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+                let permit = IN_FLIGHT.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(2))).clone().try_acquire_owned();
+                let Ok(permit) = permit else {
+                    let detail = format!("input_chars={} max_tokens={} elapsed_ms=0 outcome=model_busy", input.chars().count(), max_tokens.unwrap_or(crate::model::DEFAULT_MAX_TOKENS));
+                    if let Err(e) = self.audit.record("client", "model_infer", &detail).await {
+                        eprintln!("model_infer audit failed: {e}");
+                    }
+                    send(out, &Msg::Error { id: Some(id), message: "local model busy".into(), code: Some("model_busy".into()) });
+                    return;
+                };
                 let dev = self.clone();
                 let out = out.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     dev.model_infer_task(id, input, max_tokens, temperature, out)
                         .await;
                 });
@@ -1264,47 +1283,51 @@ impl Device {
     ) {
         // Audit/approval detail carries lengths only, never the
         // input text (it may contain private material).
+        let started = std::time::Instant::now();
         let detail = format!(
-            "model_infer input_chars={} max_tokens={:?}",
+            "model_infer input_chars={} max_tokens={}",
             input.chars().count(),
-            max_tokens
+            max_tokens.unwrap_or(crate::model::DEFAULT_MAX_TOKENS)
         );
         if let Err(reason) = self
             .gate_approval(Capability::ModelInfer, &id, &detail, &out)
             .await
         {
+            if let Err(e) = self.audit.record("client", "model_infer", &format!("{detail} elapsed_ms={} outcome=refused", started.elapsed().as_millis())).await {
+                eprintln!("model_infer audit failed: {e}");
+            }
             self.refuse(&out, &id, reason).await;
             return;
         }
         match crate::model::infer(input, max_tokens, temperature).await {
             Ok((output, elapsed_ms)) => {
-                let _ = self
+                if let Err(e) = self
                     .audit
                     .record(
                         "client",
                         "model_infer",
-                        &format!("{detail} elapsed_ms={elapsed_ms} ok=true"),
+                        &format!("{detail} elapsed_ms={} ok=true", started.elapsed().as_millis()),
                     )
-                    .await;
+                    .await { eprintln!("model_infer audit failed: {e}"); }
                 send(
                     &out,
                     &Msg::ModelInferResult {
                         id,
                         output,
-                        model: crate::model::MODEL_NAME.to_string(),
+                        model: crate::model::model_name(),
                         elapsed_ms,
                     },
                 );
             }
             Err(e) => {
-                let _ = self
+                if let Err(audit_error) = self
                     .audit
                     .record(
                         "client",
                         "model_infer",
-                        &format!("{detail} ok=false code={}", e.code),
+                        &format!("{detail} elapsed_ms={} ok=false code={}", started.elapsed().as_millis(), e.code),
                     )
-                    .await;
+                    .await { eprintln!("model_infer audit failed: {audit_error}"); }
                 send(
                     &out,
                     &Msg::Error {

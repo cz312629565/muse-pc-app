@@ -70,12 +70,10 @@ impl Default for Tiers {
 
 impl Tiers {
     pub fn get(&self, cap: Capability) -> Tier {
-        // Fallback is the product default for the capability, not
-        // blanket Ask: a tiers.json written before ModelInfer
-        // existed must not silently turn the Allow-default local
-        // inference interface into an approval prompt.
+        // Old files lack ModelInfer; other missing entries retain
+        // the conservative Ask fallback.
         self.map.get(&cap).copied().unwrap_or(match cap {
-            Capability::FileRead | Capability::ModelInfer => Tier::Allow,
+            Capability::ModelInfer => Tier::Allow,
             _ => Tier::Ask,
         })
     }
@@ -106,7 +104,7 @@ mod tests {
         assert!(tiers.check(Capability::ModelInfer).is_ok());
         // Other defaults unchanged.
         assert_eq!(tiers.get(Capability::Exec), Tier::Ask);
-        assert_eq!(tiers.get(Capability::FileRead), Tier::Allow);
+        assert_eq!(tiers.get(Capability::FileRead), Tier::Ask);
         assert_eq!(Tiers::default().get(Capability::ModelInfer), Tier::Allow);
     }
 
@@ -120,5 +118,17 @@ mod tests {
             Capability::from_str("model_infer"),
             Some(Capability::ModelInfer)
         );
+    }
+
+    #[test]
+    fn old_configuration_and_never_round_trip() {
+        let old = r#"{"map":{"exec":"ask","file_read":"allow","file_write":"ask","gui":"never"}}"#;
+        let mut tiers: Tiers = serde_json::from_str(old).unwrap();
+        assert_eq!(tiers.get(Capability::ModelInfer), Tier::Allow);
+        assert_eq!(tiers.get(Capability::Exec), Tier::Ask);
+        assert_eq!(tiers.get(Capability::FileRead), Tier::Allow);
+        tiers.set(Capability::ModelInfer, Tier::Never);
+        let restored: Tiers = serde_json::from_str(&serde_json::to_string(&tiers).unwrap()).unwrap();
+        assert_eq!(restored.get(Capability::ModelInfer), Tier::Never);
     }
 }
