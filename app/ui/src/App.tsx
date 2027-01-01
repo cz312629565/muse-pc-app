@@ -45,6 +45,7 @@ const CANONICAL_TIERS: [string, string][] = [
   ["file_read", "FILE READ"],
   ["file_write", "FILE WRITE"],
   ["gui", "GUI"],
+  ["model_infer", "MODEL INFER"],
 ];
 
 function tierLabel(capability: string): string {
@@ -183,6 +184,7 @@ export default function App() {
     file_read: "allow",
     file_write: "ask",
     gui: "ask",
+    model_infer: "allow",
   });
   const [pairingCode, setPairingCode] = useState<string | null>(null);
   const [linkId, setLinkId] = useState<string>("");

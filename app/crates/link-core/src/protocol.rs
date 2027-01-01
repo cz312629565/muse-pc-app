@@ -243,6 +243,28 @@ pub enum Msg {
         ok: bool,
         bytes: usize,
     },
+    /// Client -> device: run one inference on the PC's local model
+    /// (LocModel/Qwen4). Deliberately NO model/url/port/headers
+    /// fields: the device fixes the endpoint and model, so this
+    /// can never be turned into a general HTTP forwarder. Gated
+    /// on the `model_infer` tier (Allow by default).
+    ModelInfer {
+        id: String,
+        input: String,
+        #[serde(default)]
+        max_tokens: Option<u32>,
+        #[serde(default)]
+        temperature: Option<f32>,
+    },
+    /// Device -> client: a ModelInfer completed. Failures come
+    /// back as Error frames (code=model_offline / model_busy /
+    /// invalid_params / model_error).
+    ModelInferResult {
+        id: String,
+        output: String,
+        model: String,
+        elapsed_ms: u64,
+    },
     /// Client -> device: list configured MCP servers + their tools.
     McpList {
         id: String,

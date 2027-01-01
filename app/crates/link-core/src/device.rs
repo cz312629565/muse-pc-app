@@ -1075,6 +1075,19 @@ impl Device {
                     dev.proc_write_task(id, proc_id, data, out).await;
                 });
             }
+            Msg::ModelInfer {
+                id,
+                input,
+                max_tokens,
+                temperature,
+            } => {
+                let dev = self.clone();
+                let out = out.clone();
+                tokio::spawn(async move {
+                    dev.model_infer_task(id, input, max_tokens, temperature, out)
+                        .await;
+                });
+            }
             Msg::McpList { id } => {
                 let dev = self.clone();
                 let out = out.clone();
@@ -1239,6 +1252,69 @@ impl Device {
                 timed_out: done.1,
             },
         );
+    }
+
+    async fn model_infer_task(
+        self: Arc<Self>,
+        id: String,
+        input: String,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        out: mpsc::UnboundedSender<String>,
+    ) {
+        // Audit/approval detail carries lengths only, never the
+        // input text (it may contain private material).
+        let detail = format!(
+            "model_infer input_chars={} max_tokens={:?}",
+            input.chars().count(),
+            max_tokens
+        );
+        if let Err(reason) = self
+            .gate_approval(Capability::ModelInfer, &id, &detail, &out)
+            .await
+        {
+            self.refuse(&out, &id, reason).await;
+            return;
+        }
+        match crate::model::infer(input, max_tokens, temperature).await {
+            Ok((output, elapsed_ms)) => {
+                let _ = self
+                    .audit
+                    .record(
+                        "client",
+                        "model_infer",
+                        &format!("{detail} elapsed_ms={elapsed_ms} ok=true"),
+                    )
+                    .await;
+                send(
+                    &out,
+                    &Msg::ModelInferResult {
+                        id,
+                        output,
+                        model: crate::model::MODEL_NAME.to_string(),
+                        elapsed_ms,
+                    },
+                );
+            }
+            Err(e) => {
+                let _ = self
+                    .audit
+                    .record(
+                        "client",
+                        "model_infer",
+                        &format!("{detail} ok=false code={}", e.code),
+                    )
+                    .await;
+                send(
+                    &out,
+                    &Msg::Error {
+                        id: Some(id),
+                        message: e.message,
+                        code: Some(e.code.to_string()),
+                    },
+                );
+            }
+        }
     }
 
     async fn file_read_task(
@@ -2108,6 +2184,7 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
         | Msg::ApiChunk { id, .. }
         | Msg::ApiEscalate { id }
         | Msg::ApiResult { id, .. }
+        | Msg::ModelInfer { id, .. }
         | Msg::InputBatch { id, .. } => Some(id),
         _ => None,
     }
@@ -2174,6 +2251,8 @@ fn msg_type(msg: &Msg) -> &'static str {
         Msg::ApiChunk { .. } => "api_chunk",
         Msg::ApiEscalate { .. } => "api_escalate",
         Msg::ApiResult { .. } => "api_result",
+        Msg::ModelInfer { .. } => "model_infer",
+        Msg::ModelInferResult { .. } => "model_infer_result",
     }
 }
 

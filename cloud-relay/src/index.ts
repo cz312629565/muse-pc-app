@@ -25,6 +25,7 @@ const REQUEST_TYPES = new Set([
   "input_batch",
   "window_list",
   "window_raise",
+  "model_infer",
   "signed",
 ]);
 
