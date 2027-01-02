@@ -22,6 +22,13 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
+use rand::RngCore;
+use ed25519_dalek::Verifier;
+
+fn decode_hex(s: &str, size: usize) -> Option<Vec<u8>> {
+    if s.len() != size * 2 || !s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) { return None; }
+    (0..size).map(|i| u8::from_str_radix(&s[i*2..i*2+2], 16).ok()).collect()
+}
 
 const QUEUE_CAP: usize = 100;
 
@@ -212,7 +219,8 @@ async fn handle_conn(
 ) -> Result<()> {
     let ws = tokio_tungstenite::accept_async(stream).await?;
     let (mut sink, mut stream) = ws.split();
-    let first = match stream.next().await {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let first = match tokio::time::timeout_at(deadline, stream.next()).await? {
         Some(Ok(Message::Text(t))) => t,
         _ => anyhow::bail!("no hello frame"),
     };
@@ -233,6 +241,20 @@ async fn handle_conn(
     if link_id.is_empty() || (role != "device" && role != "client") {
         anyhow::bail!("bad hello");
     }
+    let pubkey = hello.get("pubkey").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("missing public key"))?;
+    let key_bytes: [u8; 32] = decode_hex(pubkey, 32).ok_or_else(|| anyhow::anyhow!("bad public key"))?.try_into().unwrap();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)?;
+    let mut random = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut random);
+    let nonce: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    sink.send(Message::Text(serde_json::json!({"type":"challenge", "nonce":nonce}).to_string().into())).await?;
+    let response = match tokio::time::timeout_at(deadline, stream.next()).await? {
+        Some(Ok(Message::Text(t))) => serde_json::from_str::<Value>(&t)?,
+        _ => anyhow::bail!("missing challenge response"),
+    };
+    let sig: [u8; 64] = response.get("signature").and_then(Value::as_str).and_then(|s| decode_hex(s, 64)).ok_or_else(|| anyhow::anyhow!("bad signature"))?.try_into().unwrap();
+    if response.get("type").and_then(Value::as_str) != Some("challenge_response") { anyhow::bail!("bad response"); }
+    key.verify(format!("muse-relay-auth-v1\n{role}\n{link_id}\n{nonce}").as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig))?;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let writer = tokio::spawn(async move {
         while let Some(text) = out_rx.recv().await {
@@ -252,10 +274,7 @@ async fn handle_conn(
         .get("pairing_code")
         .and_then(|p| p.as_str())
         .map(|s| s.to_string());
-    let hello_client_pubkey = hello
-        .get("client_pubkey")
-        .and_then(|p| p.as_str())
-        .map(|s| s.to_string());
+    let hello_client_pubkey = hello_pubkey.clone();
     let mut queued: Vec<String> = Vec::new();
     // Frames for a freshly connected device, sent after its
     // welcome and BEFORE the queued requests: the device must hold
@@ -297,6 +316,10 @@ async fn handle_conn(
             }
             queued = room.queue.drain(..).collect();
         } else {
+            if (room.paired && room.client_pubkey.is_none()) || room.client_pubkey.as_ref().is_some_and(|stored| Some(stored) != hello_client_pubkey.as_ref()) {
+                writer.abort();
+                anyhow::bail!("client pubkey mismatch");
+            }
             let mut just_paired = false;
             if !room.paired {
                 if let Some(expected) = room.expected_pairing_code.clone() {

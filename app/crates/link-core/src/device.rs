@@ -284,6 +284,12 @@ impl Device {
             cfg.data_dir.join("pairing.json"),
             serde_json::to_string(&pairing).unwrap_or_default(),
         );
+        let persisted_client_pin = match std::fs::read_to_string(cfg.data_dir.join("client.pub")) {
+            Ok(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+            Ok(_) => anyhow::bail!("empty persisted client pin"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         let mcp = Arc::new(McpHost::new(&cfg.data_dir));
         let device = Arc::new(Self {
             audit: Arc::new(AuditLog::new(&cfg.data_dir)),
@@ -295,7 +301,7 @@ impl Device {
             out_sender: Mutex::new(None),
             pubkey,
             pairing_code: std::sync::RwLock::new(pairing_code.clone()),
-            client_pin: RwLock::new(None),
+            client_pin: RwLock::new(persisted_client_pin),
             key_generated: AtomicBool::new(generated),
             key_events_audited: AtomicBool::new(false),
             procs: ProcRegistry::new(),
@@ -354,7 +360,26 @@ impl Device {
     }
 
     pub async fn set_paused(self: &Arc<Self>, paused: bool, actor: &str) {
-        self.state.set_paused(paused);
+        {
+            let mut pending = self.pending.lock().await;
+            self.state.set_paused(paused);
+            if paused {
+                for (approval_id, entry) in pending.drain() {
+                    (self.events)(DeviceEvent::ApprovalResolved {
+                        approval_id,
+                        decision: "deny".to_string(),
+                    });
+                    let _ = entry.tx.send(Decision::Deny);
+                }
+            }
+        }
+        if paused {
+            for proc in self.procs.list().await {
+                if proc.status == "running" {
+                    let _ = self.procs.kill(&proc.proc_id).await;
+                }
+            }
+        }
         let _ = self
             .audit
             .record(actor, "set_paused", &paused.to_string())
@@ -582,6 +607,7 @@ impl Device {
         // decide path needs the tiers write lock (set_tier).
         let tier = { self.tiers.read().await.get(cap) };
         match tier {
+            Tier::Allow if self.state.is_paused() => Err("refused: link is paused on this PC (kill switch)".into()),
             Tier::Allow => Ok(()),
             Tier::Never => Err(format!(
                 "refused: {cap:?} is set to Never on this PC"
@@ -589,7 +615,11 @@ impl Device {
             Tier::Ask => {
                 let approval_id = crate::new_id("appr");
                 let (tx, rx) = oneshot::channel::<Decision>();
-                self.pending.lock().await.insert(
+                let mut pending = self.pending.lock().await;
+                if self.state.is_paused() {
+                    return Err("refused: link is paused on this PC (kill switch)".into());
+                }
+                pending.insert(
                     approval_id.clone(),
                     PendingEntry {
                         request_id: request_id.to_string(),
@@ -598,6 +628,7 @@ impl Device {
                         tx,
                     },
                 );
+                drop(pending);
                 let _ = self
                     .audit
                     .record(
@@ -666,6 +697,7 @@ impl Device {
                     Some(Ok(Decision::Deny)) => {
                         Err("refused: approval denied by user".into())
                     }
+                    Some(Ok(_)) if self.state.is_paused() => Err("refused: link is paused on this PC (kill switch)".into()),
                     Some(Ok(_)) => Ok(()),
                     Some(Err(_)) => Err("refused: approval channel closed".into()),
                     None => {
@@ -846,7 +878,21 @@ impl Device {
             match next_frame(&mut stream, read_deadline).await {
                 FrameOutcome::Text(text) => {
                     if let Ok(parsed) = serde_json::from_str::<Msg>(&text) {
+                        if let Msg::Challenge { nonce } = &parsed {
+                            if let Some(key) = crate::keys::load_or_create_signing_key(&self.cfg.data_dir.join("device.key")) {
+                                if Some(crate::keys::pubkey_hex(&key)) == self.pubkey {
+                                    let body = format!("muse-relay-auth-v1\ndevice\n{}\n{}", self.cfg.link_id, nonce);
+                                    send(&out_tx, &Msg::ChallengeResponse { signature: crate::keys::sign_hex(&key, body.as_bytes()) });
+                                }
+                            }
+                            continue;
+                        }
+                        let queue_id = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok().and_then(|v| v.get("queue_id").and_then(|id| id.as_u64()));
                         self.handle(parsed, &out_tx).await;
+                        if let Some(id) = queue_id {
+                            let _ = out_tx.send(serde_json::json!({"type":"queue_ack", "id":id}).to_string());
+                        }
                     }
                 }
                 FrameOutcome::Liveness => {}
@@ -883,30 +929,28 @@ impl Device {
     async fn handle(self: &Arc<Self>, msg: Msg, out: &mpsc::UnboundedSender<String>) {
         match msg {
             Msg::ClientKey { pubkey } => {
-                match &pubkey {
-                    Some(pk) => {
-                        let _ = self
-                            .audit
-                            .record(
-                                "device",
-                                "client_key_pinned",
-                                &format!("pubkey_fp={}", crate::keys::fingerprint(pk)),
-                            )
-                            .await;
+                // A relay cannot clear or replace a locally pinned client key.
+                let mut pin = self.client_pin.write().await;
+                if pin.is_some() {
+                    if pubkey.as_ref() != pin.as_ref() {
+                        let _ = self.audit.record("device", "client_key_rejected", "pin mismatch or clear").await;
                     }
-                    None => {
-                        let _ = self
-                            .audit
-                            .record("device", "client_key_cleared", "pin removed")
-                            .await;
-                    }
+                    return;
                 }
-                *self.client_pin.write().await = pubkey;
+                let Some(pk) = pubkey else { return; };
+                if crate::keys::from_hex(&pk).map_or(true, |b| b.len() != 32) { return; }
+                use std::io::Write;
+                let saved = std::fs::OpenOptions::new().write(true).create_new(true)
+                    .open(self.cfg.data_dir.join("client.pub"))
+                    .and_then(|mut f| { f.write_all(pk.as_bytes())?; f.sync_all() });
+                if saved.is_err() { return; }
+                let _ = self.audit.record("device", "client_key_pinned", &format!("pubkey_fp={}", crate::keys::fingerprint(&pk))).await;
+                *pin = Some(pk);
             }
             Msg::PairingCompleted => {
                 self.rotate_pairing_code(out).await;
             }
-            Msg::Signed { payload, sig } => {
+            Msg::Signed { payload, sig, nonce, timestamp } => {
                 let pin = self.client_pin.read().await.clone();
                 let Some(pin) = pin else {
                     // Signed frame but nothing pinned to verify
@@ -916,9 +960,17 @@ impl Device {
                         .await;
                     return;
                 };
-                if !crate::keys::verify_hex(&pin, payload.as_bytes(), &sig) {
+                let (Some(nonce), Some(timestamp)) = (nonce, timestamp) else {
+                    self.refuse_sig(out, None, "signed", "refused: missing nonce or timestamp").await;
+                    return;
+                };
+                if !crate::keys::verify_hex(&pin, &crate::replay::signed_bytes(&payload, &nonce, timestamp), &sig) {
                     let (id, ty) = parse_payload_meta(&payload);
                     self.refuse_sig(out, id, ty, "refused: bad signature").await;
+                    return;
+                }
+                if crate::replay::record(&self.cfg.data_dir, &nonce, timestamp).is_err() {
+                    self.refuse_sig(out, None, "signed", "refused: replay or invalid timestamp").await;
                     return;
                 }
                 match serde_json::from_str::<Msg>(&payload) {
@@ -1974,7 +2026,9 @@ impl Device {
         let mut failed_index: Option<usize> = None;
         let mut error: Option<String> = None;
         for (i, step) in steps.iter().enumerate() {
-            let r: Result<(), String> = match step {
+            let r: Result<(), String> = if self.state.is_paused() {
+                Err("refused: link is paused on this PC (kill switch)".into())
+            } else { match step {
                 BatchStep::Wait { ms } => {
                     tokio::time::sleep(std::time::Duration::from_millis(*ms)).await;
                     Ok(())
@@ -1991,7 +2045,7 @@ impl Device {
                     Some(req) => crate::gui::send_input(req).await,
                     None => Err("unhandled batch step".into()),
                 },
-            };
+            }};
             let sr = match r {
                 Ok(()) => crate::protocol::StepResult {
                     ok: true,
@@ -2149,38 +2203,10 @@ fn send(out: &mpsc::UnboundedSender<String>, msg: &Msg) {
     }
 }
 
-/// Client -> device request frames: the frames the Slice E signing
-/// gate protects. Device -> client frames, Ping, and relay control
-/// frames are not requests.
+/// Only liveness frames are accepted unsigned through the generic path.
+/// Relay control frames are handled separately before this gate.
 fn is_request_msg(msg: &Msg) -> bool {
-    matches!(
-        msg,
-        Msg::Exec { .. }
-            | Msg::FileRead { .. }
-            | Msg::FileWrite { .. }
-            | Msg::FileList { .. }
-            | Msg::StateGet { .. }
-            | Msg::SetPaused { .. }
-            | Msg::ApprovalDecision { .. }
-            | Msg::ProcStart { .. }
-            | Msg::ProcList { .. }
-            | Msg::ProcKill { .. }
-            | Msg::ProcTail { .. }
-            | Msg::ProcWrite { .. }
-            | Msg::McpList { .. }
-            | Msg::McpCall { .. }
-            | Msg::UiaSnapshot { .. }
-            | Msg::Screenshot { .. }
-            | Msg::UiaAction { .. }
-            | Msg::Input { .. }
-            | Msg::InputBatch { .. }
-            | Msg::WindowList { .. }
-            | Msg::WindowRaise { .. }
-            | Msg::ApiSubscribe { .. }
-            | Msg::ApiChunk { .. }
-            | Msg::ApiEscalate { .. }
-            | Msg::ApiResult { .. }
-    )
+    !matches!(msg, Msg::Ping | Msg::Pong)
 }
 
 fn request_id_of(msg: &Msg) -> Option<&str> {
@@ -2215,6 +2241,8 @@ fn request_id_of(msg: &Msg) -> Option<&str> {
 
 fn msg_type(msg: &Msg) -> &'static str {
     match msg {
+        Msg::Challenge { .. } => "challenge",
+        Msg::ChallengeResponse { .. } => "challenge_response",
         Msg::Hello { .. } => "hello",
         Msg::Welcome { .. } => "welcome",
         Msg::Error { .. } => "error",
@@ -2295,6 +2323,16 @@ mod tests {
     use futures_util::StreamExt;
     use std::time::Duration;
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn model_infer_requires_signature_and_liveness_does_not() {
+        use crate::protocol::Msg;
+        assert!(super::is_request_msg(&Msg::ModelInfer {
+            id: "1".into(), input: "hello".into(), max_tokens: None, temperature: None,
+        }));
+        assert!(!super::is_request_msg(&Msg::Ping));
+        assert!(!super::is_request_msg(&Msg::Pong));
+    }
 
     #[test]
     fn liveness_constants_relationship() {

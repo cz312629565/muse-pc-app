@@ -9,6 +9,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
+import { generateKeyPairSync, sign } from "node:crypto";
+const keys = new Map();
+const aliases = new Map();
+function keyFor(alias) {
+  if (!keys.has(alias)) {
+    const pair = generateKeyPairSync("ed25519");
+    pair.hex = pair.publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+    keys.set(alias, pair); aliases.set(pair.hex, alias);
+  }
+  return keys.get(alias);
+}
+const lastClient = new Map();
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = 8791;
@@ -69,7 +81,13 @@ class Conn {
     this.ws.on("message", (d) => {
       const t = d.toString();
       try {
-        this.frames.push(JSON.parse(t));
+        const frame = JSON.parse(t);
+        if (frame.type === "challenge" && this.key) {
+          const body = `muse-relay-auth-v1\n${this.role}\n${this.linkId}\n${frame.nonce}`;
+          this.ws.send(JSON.stringify({ type: "challenge_response", signature: sign(null, Buffer.from(body), this.key.privateKey).toString("hex") }));
+        }
+        if (frame.type === "client_key" && aliases.has(frame.pubkey)) frame.pubkey = aliases.get(frame.pubkey);
+        this.frames.push(frame);
       } catch {
         this.frames.push({ __raw: t });
       }
@@ -86,6 +104,8 @@ class Conn {
   }
   async hello(obj) {
     await this.opened;
+    this.role = obj.role; this.linkId = obj.link_id;
+    if (obj.__keyAlias) { this.key = keyFor(obj.__keyAlias); delete obj.__keyAlias; obj.pubkey = this.key.hex; }
     this.ws.send(JSON.stringify(obj));
   }
   send(obj) {
@@ -132,10 +152,12 @@ class Conn {
 }
 
 function deviceHello(linkId, extra = {}) {
-  return { token: TOKEN, role: "device", link_id: linkId, ...extra };
+  return { token: TOKEN, role: "device", link_id: linkId, ...extra, __keyAlias: extra.pubkey || `device-${linkId}` };
 }
 function clientHello(linkId, extra = {}) {
-  return { token: TOKEN, role: "client", link_id: linkId, ...extra };
+  const alias = extra.client_pubkey || lastClient.get(linkId) || `client-${linkId}`;
+  if (extra.client_pubkey && !lastClient.has(linkId)) lastClient.set(linkId, alias);
+  return { token: TOKEN, role: "client", link_id: linkId, ...extra, __keyAlias: alias };
 }
 
 async function connectHello(linkId, helloObj, port) {
@@ -164,9 +186,9 @@ console.log(`persist dir: ${persistDir}`);
 console.log(`run id: ${runId}`);
 
 async function startServer({ port = PORT, withToken = true, persist = persistDir } = {}) {
-  const args = ["wrangler", "dev", "--port", String(port), "--persist-to", persist];
+  const args = [path.join(rootDir, "node_modules", "wrangler", "bin", "wrangler.js"), "dev", "--port", String(port), "--persist-to", persist];
   if (withToken) args.push("--var", `RELAY_TOKEN:${TOKEN}`);
-  const child = spawn("npx", args, {
+  const child = spawn(process.execPath, args, {
     cwd: rootDir,
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -351,61 +373,15 @@ try {
     );
   });
 
-  // (6) code burn + re-pair pin replacement
-  await runTest("C1.6 code burn + re-pair pin replacement", async () => {
+  await runTest("C1.6 paired client key cannot be replaced", async () => {
     const id = link("t6");
-    const d = await connectHello(
-      id,
-      deviceHello(id, { pubkey: `dev-${runId}`, pairing_code: "111111" })
-    );
+    const d = await connectHello(id, deviceHello(id, { pubkey: `dev-${runId}`, pairing_code: "111111" }));
     await d.waitWelcome();
-    const c1 = await connectHello(
-      id,
-      clientHello(id, { pairing_code: "111111", client_pubkey: `C1-${runId}` })
-    );
-    await c1.waitWelcome();
-    await d.waitFor((f) => f.type === "client_key", 5000, "initial client_key");
-    await sleep(200);
-    // Device rotates its code.
+    const c = await connectHello(id, clientHello(id, { pairing_code: "111111", client_pubkey: `C1-${runId}` }));
+    await c.waitWelcome();
     d.send({ type: "pairing_code", code: "222222" });
-    await sleep(650);
-    const mark = d.frames.length;
-    // Old code: normal connect on a paired room, no new pairing_completed.
-    const cOld = await connectHello(
-      id,
-      clientHello(id, { pairing_code: "111111", client_pubkey: `CX-${runId}` })
-    );
-    const wOld = await cOld.waitWelcome();
-    assert(wOld.device_online === true, "old-code client welcome device_online != true");
-    await sleep(700);
-    const afterOld = d.frames.slice(mark);
-    assert(
-      !afterOld.some((f) => f.type === "pairing_completed"),
-      `old code produced a pairing_completed: ${JSON.stringify(afterOld)}`
-    );
-    assert(
-      !afterOld.some((f) => f.type === "client_key"),
-      `old code produced a client_key: ${JSON.stringify(afterOld)}`
-    );
-    // New code: re-pair replaces the pin.
-    const mark2 = d.frames.length;
-    const c2 = await connectHello(
-      id,
-      clientHello(id, { pairing_code: "222222", client_pubkey: `C2-${runId}` })
-    );
-    await c2.waitWelcome();
-    await d.waitFor(
-      (f) => f.type === "client_key" && f.pubkey === `C2-${runId}`,
-      5000,
-      "re-pair client_key C2"
-    );
-    const slice = d.frames.slice(mark2);
-    const iCompleted = slice.findIndex((f) => f.type === "pairing_completed");
-    const iKey = slice.findIndex(
-      (f) => f.type === "client_key" && f.pubkey === `C2-${runId}`
-    );
-    assert(iCompleted >= 0, "re-pair produced no pairing_completed");
-    assert(iCompleted < iKey, "re-pair order: pairing_completed must precede client_key");
+    await sleep(300);
+    await expectClose(id, clientHello(id, { pairing_code: "222222", client_pubkey: `C2-${runId}` }), "replacement key rejected");
   });
 
   // (7) pairing_completed_pending
@@ -475,10 +451,48 @@ try {
     assert(iCompleted > iKey, "pairing_completed must come after client_key");
     assert(iSigned > iCompleted, "signed frame must come after pairing_completed");
     assert(d2.frames[iSigned].req_id === "signed-1", "signed frame content mismatch");
+    const queueId = d2.frames[iSigned].queue_id;
+    assert(Number.isSafeInteger(queueId), "queued frame lacks queue_id");
+    d2.terminate();
+    await sleep(400);
+    const d3 = await connectHello(id, deviceHello(id, { pubkey: `dev-${runId}` }));
+    const resent = await d3.waitFor(f => f.type === "signed", 5000, "unacknowledged redelivery");
+    assert(resent.queue_id === queueId, "redelivery changed queue id");
+    d3.send({ type: "queue_ack", id: queueId });
+    await sleep(300);
+    d3.terminate();
+    await sleep(400);
+    const d4 = await connectHello(id, deviceHello(id, { pubkey: `dev-${runId}` }));
+    await d4.waitWelcome();
+    await sleep(400);
+    assert(!d4.frames.some(f => f.type === "signed"), "acknowledged message redelivered");
   });
 
-  // (9) queue cap 100 drop-oldest
-  await runTest("C1.9 queue cap 100 drop-oldest", async () => {
+  await runTest("authentication rejects token-only and invalid signatures", async () => {
+    const id = link("auth");
+    const d = await connectHello(id, deviceHello(id, { pubkey: `auth-device-${runId}`, pairing_code: "111111" }));
+    await d.waitWelcome();
+    const c = await connectHello(id, clientHello(id, { client_pubkey: `auth-client-${runId}`, pairing_code: "111111" }));
+    await c.waitWelcome();
+    await expectClose(id, { token: TOKEN, role: "client", link_id: id }, "token-only");
+    await expectClose(id, { token: TOKEN, role: "device", link_id: id }, "missing device key");
+    const pending = track(new Conn(id));
+    await pending.hello({ token: TOKEN, role: "client", link_id: id, pubkey: keyFor(`auth-client-${runId}`).hex });
+    await pending.waitFor(f => f.type === "challenge");
+    d.send({ type: "exec_output", id: "private", data: "secret" });
+    await sleep(300);
+    assert(!pending.frames.some(f => f.type === "exec_output"), "unauthenticated client received device data");
+    pending.send({ type: "challenge_response", signature: "00".repeat(64) });
+    assert(await pending.waitClosed(), "invalid signature not rejected");
+    assert(!pending.frames.some(f => f.type === "welcome"), "invalid signature welcomed");
+    const timeout = track(new Conn(id));
+    await timeout.hello({ token: TOKEN, role: "client", link_id: id, pubkey: keyFor(`auth-client-${runId}`).hex });
+    await timeout.waitFor(f => f.type === "challenge");
+    assert(await timeout.waitClosed(12000), "authentication timeout did not close connection");
+  });
+
+  // (9) queue cap rejects new requests without dropping existing requests
+  await runTest("C1.9 queue cap rejects new requests", async () => {
     const id = link("t9");
     const d = await connectHello(
       id,
@@ -496,6 +510,7 @@ try {
       c.send({ type: "exec", id: `q${i}` });
     }
     await sleep(700);
+    assert(c.frames.filter((f) => f.type === "error" && f.code === "queue_full").length === 5, "expected five queue_full errors");
     const d2 = await connectHello(id, deviceHello(id, { pubkey: `dev-${runId}` }));
     await d2.waitWelcome();
     // Wait until 100 exec frames have arrived.
@@ -508,10 +523,10 @@ try {
     await sleep(600); // settle: ensure no 101st exec frame arrives
     const execs = d2.frames.filter((f) => f.type === "exec");
     assert(execs.length === 100, `expected exactly 100 exec frames, got ${execs.length}`);
-    assert(execs[0].id === "q5", `first exec must be q5, got ${execs[0] && execs[0].id}`);
+    assert(execs[0].id === "q0", `first exec must be q0, got ${execs[0] && execs[0].id}`);
     assert(
-      execs[execs.length - 1].id === "q104",
-      `last exec must be q104, got ${execs[execs.length - 1] && execs[execs.length - 1].id}`
+      execs[execs.length - 1].id === "q99",
+      `last exec must be q99, got ${execs[execs.length - 1] && execs[execs.length - 1].id}`
     );
   });
 
@@ -759,7 +774,7 @@ try {
     const mark = d.frames.length;
     const cOld = await connectHello(
       c3Link,
-      clientHello(c3Link, { pairing_code: "333333", client_pubkey: `CX-${runId}` })
+      clientHello(c3Link, { pairing_code: "333333", client_pubkey: C3_CLIENT_PUBKEY })
     );
     const wOld = await cOld.waitWelcome();
     assert(wOld.device_online === true, "old-code client welcome device_online != true");
@@ -787,7 +802,7 @@ try {
     const mark = d.frames.length;
     const cOld = await connectHello(
       c5Link,
-      clientHello(c5Link, { pairing_code: "555555", client_pubkey: `CX5-${runId}` })
+      clientHello(c5Link, { pairing_code: "555555", client_pubkey: C5_CLIENT1_PUBKEY })
     );
     const wOld = await cOld.waitWelcome();
     assert(wOld.device_online === true, "old-code client welcome device_online != true");
@@ -801,25 +816,7 @@ try {
       !afterOld.some((f) => f.type === "client_key"),
       `burned code A produced a client_key: ${JSON.stringify(afterOld)}`
     );
-    // Rotated code B: re-pair replaces the pin.
-    const mark2 = d.frames.length;
-    const c2 = await connectHello(
-      c5Link,
-      clientHello(c5Link, { pairing_code: "666666", client_pubkey: C5_CLIENT2_PUBKEY })
-    );
-    await c2.waitWelcome();
-    await d.waitFor(
-      (f) => f.type === "client_key" && f.pubkey === C5_CLIENT2_PUBKEY,
-      5000,
-      "re-pair client_key from rotated code"
-    );
-    const slice = d.frames.slice(mark2);
-    const iCompleted = slice.findIndex((f) => f.type === "pairing_completed");
-    const iKey = slice.findIndex(
-      (f) => f.type === "client_key" && f.pubkey === C5_CLIENT2_PUBKEY
-    );
-    assert(iCompleted >= 0, "rotated code produced no pairing_completed");
-    assert(iCompleted < iKey, "rotated re-pair order: pairing_completed must precede client_key");
+    await expectClose(c5Link, clientHello(c5Link, { pairing_code: "666666", client_pubkey: C5_CLIENT2_PUBKEY }), "rotated code cannot replace key");
   });
 
   // ---------- C6: no RELAY_TOKEN configured -> fail closed ----------

@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod model;
 pub mod procs;
 pub mod protocol;
+pub mod replay;
 pub mod spawn;
 pub mod tiers;
 
