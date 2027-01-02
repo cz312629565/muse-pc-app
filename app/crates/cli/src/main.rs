@@ -278,8 +278,10 @@ async fn main() -> Result<()> {
         let payload = serde_json::to_string(msg).unwrap();
         let text = match &client_key {
             Some(key) => {
-                let sig = link_core::keys::sign_hex(key, payload.as_bytes());
-                serde_json::to_string(&Msg::Signed { payload, sig }).unwrap()
+                let nonce = link_core::replay::new_nonce();
+                let timestamp = link_core::replay::now_seconds().expect("system clock before Unix epoch");
+                let sig = link_core::keys::sign_hex(key, &link_core::replay::signed_bytes(&payload, &nonce, timestamp));
+                serde_json::to_string(&Msg::Signed { payload, sig, nonce: Some(nonce), timestamp: Some(timestamp) }).unwrap()
             }
             None => payload,
         };
@@ -290,7 +292,7 @@ async fn main() -> Result<()> {
         link_id: link_id.clone(),
         token,
         device_name: None,
-        pubkey: None,
+        pubkey: client_pubkey.clone(),
         pairing_code,
         client_pubkey,
     });
@@ -326,6 +328,11 @@ async fn main() -> Result<()> {
     }
     while !welcomed {
         match recv!() {
+            Msg::Challenge { nonce } => {
+                let key = client_key.as_ref().ok_or_else(|| anyhow::anyhow!("client signing key unavailable"))?;
+                let body = format!("muse-relay-auth-v1\nclient\n{}\n{}", link_id, nonce);
+                send_raw(&Msg::ChallengeResponse { signature: link_core::keys::sign_hex(key, body.as_bytes()) });
+            }
             Msg::Welcome { device_online, .. } => {
                 if !device_online {
                     eprintln!("note: class=device_offline device offline; request will queue at the relay");

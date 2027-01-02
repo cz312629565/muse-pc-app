@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Msg {
+    Challenge { nonce: String },
+    ChallengeResponse { signature: String },
     /// First frame on any connection.
     Hello {
         role: String, // "device" | "client"
@@ -31,12 +33,16 @@ pub enum Msg {
     },
     /// Client -> device envelope for a signed request frame: payload
     /// is the exact JSON string of the inner Msg, sig the hex
-    /// Ed25519 signature over the payload bytes by the paired
-    /// client's key. The relay forwards/queues it like any request
-    /// but never verifies; the device does (Slice E).
+    /// Ed25519 signature over the v2 encoding of timestamp, nonce,
+    /// payload length and payload by the paired client key. The relay
+    /// forwards it; the device verifies the signature and replay window.
     Signed {
         payload: String,
         sig: String,
+        #[serde(default)]
+        nonce: Option<String>,
+        #[serde(default)]
+        timestamp: Option<u64>,
     },
     /// Relay -> device: the paired client's pinned public key
     /// (None clears the pin). Sent when pairing completes and

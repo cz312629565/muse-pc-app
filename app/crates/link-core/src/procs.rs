@@ -119,7 +119,7 @@ pub const KILL_VERIFY_DEADLINE: std::time::Duration = std::time::Duration::from_
 /// timeout branches) and the kill verifier read it through the
 /// shared ProcSlot.
 #[cfg(windows)]
-struct TreeControl {
+pub(crate) struct TreeControl {
     /// Job Object handle (raw value so the slot stays Send/Sync
     /// without holding the windows HANDLE wrapper across tasks).
     /// The job is created with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -130,7 +130,7 @@ struct TreeControl {
 }
 
 #[cfg(unix)]
-struct TreeControl {
+pub(crate) struct TreeControl {
     /// Process group id of the spawned child. The child is
     /// spawned with process_group(0), so pgid == child pid and
     /// every descendant that does not setsid itself into a new
@@ -139,13 +139,28 @@ struct TreeControl {
 }
 
 #[cfg(not(any(windows, unix)))]
-struct TreeControl;
+pub(crate) struct TreeControl;
 
 impl TreeControl {
+    pub(crate) fn configure(builder: &mut Command) {
+        #[cfg(unix)]
+        builder.process_group(0);
+        #[cfg(not(unix))]
+        let _ = builder;
+    }
+
+    pub(crate) fn for_child(child: &tokio::process::Child) -> Self {
+        #[cfg(windows)]
+        { Self { job: create_job_for_child(child) } }
+        #[cfg(unix)]
+        { Self { pgid: child.id().map(|pid| pid as i32) } }
+        #[cfg(not(any(windows, unix)))]
+        { let _ = child; Self }
+    }
     /// Terminate the whole tree, promptly. Best-effort: callers
     /// still `Child::kill` the root afterwards as a fallback for
     /// the case where container setup failed at spawn.
-    fn terminate(&self) {
+    pub(crate) fn terminate(&self) {
         #[cfg(windows)]
         {
             if let Some(job) = self.job {

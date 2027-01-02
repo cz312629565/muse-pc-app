@@ -72,6 +72,8 @@ export class PairRoom extends DurableObject {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS queue (id INTEGER PRIMARY KEY AUTOINCREMENT, frame TEXT NOT NULL)"
     );
+    // Old persisted queues predate expiry; treat those entries as expired.
+    try { this.sql.exec("ALTER TABLE queue ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0"); } catch {}
     ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}')
     );
@@ -177,7 +179,7 @@ export class PairRoom extends DurableObject {
   openSockets() {
     return this.ctx.getWebSockets().filter((ws) => {
       const a = this.attachmentOf(ws);
-      return a && a.stage === "open";
+      return a && a.stage === "open" && a.authenticated === true;
     });
   }
 
@@ -216,6 +218,10 @@ export class PairRoom extends DurableObject {
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ stage: "hello", linkId });
+    setTimeout(() => {
+      const a = this.attachmentOf(server);
+      if (a && a.stage !== "open") { try { server.serializeAttachment({ stage: "closed" }); server.close(1008, "authentication timeout"); } catch {} }
+    }, 10000);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -226,13 +232,31 @@ export class PairRoom extends DurableObject {
     }
     const attachment = this.attachmentOf(ws) || { stage: "hello", linkId: null };
     if (attachment.stage === "hello") {
-      this.handleHello(ws, attachment, message);
-    } else {
+      await this.handleHello(ws, attachment, message);
+    } else if (attachment.stage === "challenge") {
+      await this.handleChallenge(ws, attachment, message);
+    } else if (attachment.stage === "open" && attachment.authenticated === true) {
       this.handleForward(ws, attachment, message);
+    } else {
+      ws.close(1008);
     }
   }
 
-  handleHello(ws, attachment, text) {
+  async handleChallenge(ws, attachment, text) {
+    ws.serializeAttachment({ ...attachment, stage: "verifying" });
+    try {
+      const response = JSON.parse(text);
+      if (response.type !== "challenge_response" || !/^[0-9a-f]{128}$/.test(response.signature)) throw new Error("bad signature");
+      const bytes = (s) => Uint8Array.from(s.match(/../g), (x) => parseInt(x, 16));
+      const key = await crypto.subtle.importKey("raw", bytes(attachment.hello.pubkey), { name: "Ed25519" }, false, ["verify"]);
+      const signed = new TextEncoder().encode(`muse-relay-auth-v1\n${attachment.hello.role}\n${attachment.linkId}\n${attachment.nonce}`);
+      if (!await crypto.subtle.verify("Ed25519", key, bytes(response.signature), signed)) throw new Error("bad signature");
+      if (this.attachmentOf(ws)?.stage !== "verifying") return;
+      await this.handleHello(ws, attachment, JSON.stringify(attachment.hello), true);
+    } catch { try { ws.close(1008); } catch {} }
+  }
+
+  async handleHello(ws, attachment, text, verified = false) {
     let hello;
     try {
       hello = JSON.parse(text);
@@ -265,14 +289,21 @@ export class PairRoom extends DurableObject {
       return;
     }
     const linkId = attachment.linkId;
+    if (typeof hello.pubkey !== "string" || !/^[0-9a-f]{64}$/.test(hello.pubkey)) { ws.close(1008); return; }
+    if (!verified) {
+      const nonce = Array.from(crypto.getRandomValues(new Uint8Array(32)), b => b.toString(16).padStart(2, "0")).join("");
+      ws.serializeAttachment({ stage: "challenge", linkId, hello, nonce });
+      this.safeSend(ws, JSON.stringify({ type: "challenge", nonce }));
+      return;
+    }
     const state = this.loadState();
     let dirty = false;
 
     const helloPubkey = typeof hello.pubkey === "string" ? hello.pubkey : null;
     const helloPairing =
       typeof hello.pairing_code === "string" ? hello.pairing_code : null;
-    const helloClientPubkey =
-      typeof hello.client_pubkey === "string" ? hello.client_pubkey : null;
+    const helloClientPubkey = helloPubkey;
+    if (role === "client" && ((state.paired && !state.client_pubkey) || (state.client_pubkey != null && state.client_pubkey !== helloPubkey))) { ws.close(1008); return; }
 
     if (role === "device") {
       if (helloPubkey !== null) {
@@ -313,21 +344,19 @@ export class PairRoom extends DurableObject {
         state.pairing_completed_pending = false;
         dirty = true;
       }
-      // Drain queue in order.
+      this.expireQueue();
+      // Keep delivered entries until the authenticated device acknowledges them.
       let queued = [];
       try {
         queued = this.sql
-          .exec("SELECT frame FROM queue ORDER BY id ASC")
+          .exec("SELECT id, frame FROM queue ORDER BY id ASC")
           .toArray()
-          .map((r) => r.frame);
-        if (queued.length > 0) {
-          this.sql.exec("DELETE FROM queue");
-        }
+          .map((r) => JSON.stringify({ ...JSON.parse(r.frame), queue_id: r.id }));
       } catch {
         queued = [];
       }
       if (dirty) this.saveState();
-      ws.serializeAttachment({ stage: "open", linkId, role });
+      ws.serializeAttachment({ stage: "open", linkId, role, authenticated: true });
       this.safeSend(
         ws,
         JSON.stringify({ type: "welcome", link_id: linkId, device_online: true })
@@ -395,7 +424,7 @@ export class PairRoom extends DurableObject {
         }
       }
       if (dirty) this.saveState();
-      ws.serializeAttachment({ stage: "open", linkId, role });
+      ws.serializeAttachment({ stage: "open", linkId, role, authenticated: true });
       this.safeSend(
         ws,
         JSON.stringify({
@@ -420,6 +449,12 @@ export class PairRoom extends DurableObject {
     }
     const role = attachment.role;
     if (role === "device") {
+      if (type === "queue_ack") {
+        if (Number.isSafeInteger(parsed.id) && parsed.id > 0) {
+          this.sql.exec("DELETE FROM queue WHERE id = ?", parsed.id);
+        }
+        return;
+      }
       if (type === "pairing_code") {
         if (parsed && typeof parsed.code === "string") {
           // Code rotation announced mid-session: persist the
@@ -441,14 +476,34 @@ export class PairRoom extends DurableObject {
       }
       const device = this.deviceSocket(ws);
       if (device) {
+        // Only the relay may assign queue IDs; otherwise a client can
+        // make a live request acknowledge an unrelated queued entry.
+        if (parsed && typeof parsed === "object" && "queue_id" in parsed) {
+          delete parsed.queue_id;
+          text = JSON.stringify(parsed);
+        }
         this.safeSend(device, text);
       } else if (type !== undefined && REQUEST_TYPES.has(type)) {
-        this.sql.exec("INSERT INTO queue (frame) VALUES (?)", text);
-        this.sql.exec(
-          "DELETE FROM queue WHERE id NOT IN (SELECT id FROM queue ORDER BY id DESC LIMIT 100)"
-        );
+        this.expireQueue();
+        const count = this.sql.exec("SELECT COUNT(*) AS n FROM queue").toArray()[0].n;
+        if (count >= 100) {
+          this.safeSend(ws, JSON.stringify({type: "error", id: parsed.id ?? parsed.req_id ?? null, code: "queue_full", message: "offline queue is full"}));
+        } else {
+          this.sql.exec("INSERT INTO queue (frame, expires_at) VALUES (?, ?)", text, Date.now() + 300000);
+        }
       }
       // else drop
+    }
+  }
+
+  expireQueue() {
+    const expired = this.sql.exec("SELECT id, frame FROM queue WHERE expires_at <= ?", Date.now()).toArray();
+    for (const row of expired) {
+      let request = {};
+      try { request = JSON.parse(row.frame); } catch {}
+      const error = JSON.stringify({type: "error", id: request.id ?? request.req_id ?? null, code: "queue_expired", message: "offline request expired"});
+      for (const client of this.clientSockets()) this.safeSend(client, error);
+      this.sql.exec("DELETE FROM queue WHERE id = ?", row.id);
     }
   }
 

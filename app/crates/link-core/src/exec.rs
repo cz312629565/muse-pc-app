@@ -60,6 +60,7 @@ pub fn exec_stream(
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         crate::spawn::no_window(&mut builder);
+        crate::procs::TreeControl::configure(&mut builder);
         if let Some(dir) = &cwd {
             builder.current_dir(dir);
         }
@@ -81,6 +82,7 @@ pub fn exec_stream(
                 return;
             }
         };
+        let tree = crate::procs::TreeControl::for_child(&child);
         let mut readers = Vec::new();
         if let Some(pipe) = child.stdout.take() {
             readers.push(spawn_reader(pipe, "stdout", tx.clone()));
@@ -95,6 +97,7 @@ pub fn exec_stream(
                 Ok(Ok(status)) => (status.code(), false),
                 Ok(Err(_)) => (None, false),
                 Err(_) => {
+                    tree.terminate();
                     let _ = child.kill().await;
                     (None, true)
                 }
@@ -105,4 +108,23 @@ pub fn exec_stream(
         let _ = tx.send(ExecEvent::Done { exit_code, timed_out }).await;
     });
     rx
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timeout_kills_descendant_before_it_writes() {
+        let marker = std::env::temp_dir().join(format!("muse-exec-tree-{}", crate::new_id("test")));
+        let cmd = format!("(sleep 3; printf alive > '{}') & wait", marker.display());
+        let mut rx = exec_stream(cmd, None, 1);
+        let mut timed_out = false;
+        while let Some(event) = rx.recv().await {
+            if let ExecEvent::Done { timed_out: value, .. } = event { timed_out = value; }
+        }
+        assert!(timed_out);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "descendant survived the timeout");
+    }
 }

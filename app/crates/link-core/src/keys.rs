@@ -10,13 +10,24 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.is_ascii() || s.len() % 2 != 0 {
         return None;
     }
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn malformed_unicode_key_and_signature_are_rejected_without_panicking() {
+        let key = format!("{}aa", "€".repeat(10));
+        let sig = format!("{}aa", "€".repeat(42));
+        assert!(!super::verify_hex(&key, b"message", &"00".repeat(64)));
+        assert!(!super::verify_hex(&"00".repeat(32), b"message", &sig));
+    }
 }
 
 pub fn pubkey_hex(key: &SigningKey) -> String {
